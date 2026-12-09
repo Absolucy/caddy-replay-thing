@@ -16,7 +16,7 @@ func init() {
 	caddy.RegisterModule(MatchLatestReplay{})
 }
 
-// MatchLatestReplay matches requests for the replay-NNNN.replay file
+// MatchLatestReplay matches requests for the round-NNNN.replay file
 // with the highest NNNN in its directory.
 type MatchLatestReplay struct {
 	// Root directory to resolve request paths against.
@@ -87,7 +87,7 @@ func (m MatchLatestReplay) MatchWithError(r *http.Request) (bool, error) {
 }
 
 func parseReplayNum(name string) (uint64, bool) {
-	s, ok := strings.CutPrefix(name, "replay-")
+	s, ok := strings.CutPrefix(name, "round-")
 	if !ok {
 		return 0, false
 	}
