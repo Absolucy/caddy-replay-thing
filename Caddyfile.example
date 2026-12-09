@@ -1,0 +1,14 @@
+example.com {
+	root * /srv/replays
+
+	@latest {
+		latest_replay
+	}
+
+	# generate hash with: caddy hash-password
+	basic_auth @latest {
+		admin $2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG
+	}
+
+	file_server browse
+}
