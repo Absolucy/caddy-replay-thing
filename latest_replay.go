@@ -1,11 +1,16 @@
 package latestreplay
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
-	"os"
-	"path/filepath"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
@@ -17,12 +22,27 @@ func init() {
 }
 
 // MatchLatestReplay matches requests for the round-NNNN.replay file
-// with the highest NNNN in its directory.
+// with the highest NNNN in its upstream directory listing.
 type MatchLatestReplay struct {
-	// Root directory to resolve request paths against.
-	// Defaults to {http.vars.root}, or "." if unset.
-	Root string `json:"root,omitempty"`
+	Upstream string `json:"upstream"`
+
+	upstream *url.URL
 }
+
+var indexClient = &http.Client{Timeout: 10 * time.Second}
+
+const indexCacheTTL = 5 * time.Second
+
+type cachedIndex struct {
+	highest   uint64
+	found     bool
+	fetchedAt time.Time
+}
+
+var (
+	indexCacheMu sync.Mutex
+	indexCache   = map[string]cachedIndex{}
+)
 
 func (MatchLatestReplay) CaddyModule() caddy.ModuleInfo {
 	return caddy.ModuleInfo{
@@ -33,14 +53,15 @@ func (MatchLatestReplay) CaddyModule() caddy.ModuleInfo {
 
 // UnmarshalCaddyfile parses:
 //
-//	latest_replay [root]
+//	latest_replay <upstream>
 func (m *MatchLatestReplay) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
+		if !d.NextArg() {
+			return d.ArgErr()
+		}
+		m.Upstream = d.Val()
 		if d.NextArg() {
-			m.Root = d.Val()
-			if d.NextArg() {
-				return d.ArgErr()
-			}
+			return d.ArgErr()
 		}
 		if d.NextBlock(0) {
 			return d.Err("unexpected block")
@@ -49,41 +70,79 @@ func (m *MatchLatestReplay) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
-func (m MatchLatestReplay) MatchWithError(r *http.Request) (bool, error) {
-	root := m.Root
-	if root == "" {
-		root = "{http.vars.root}"
+func (m *MatchLatestReplay) Provision(caddy.Context) error {
+	if m.Upstream == "" {
+		return fmt.Errorf("latest_replay: upstream is required")
 	}
-	if repl, ok := r.Context().Value(caddy.ReplacerCtxKey).(*caddy.Replacer); ok {
-		root = repl.ReplaceAll(root, ".")
+	u, err := url.Parse(m.Upstream)
+	if err != nil {
+		return fmt.Errorf("latest_replay: bad upstream %q: %w", m.Upstream, err)
 	}
+	m.upstream = u
+	return nil
+}
 
-	fullPath := caddyhttp.SanitizedPathJoin(root, r.URL.Path)
-	reqNum, ok := parseReplayNum(filepath.Base(fullPath))
+func (m MatchLatestReplay) MatchWithError(r *http.Request) (bool, error) {
+	reqPath := r.URL.EscapedPath()
+	reqNum, ok := parseReplayNum(path.Base(reqPath))
 	if !ok {
 		return false, nil
 	}
 
-	entries, err := os.ReadDir(filepath.Dir(fullPath))
-	if err != nil {
+	key := m.upstream.JoinPath(path.Dir(reqPath) + "/").String()
+	indexCacheMu.Lock()
+	entry, cached := indexCache[key]
+	indexCacheMu.Unlock()
+
+	// round numbers only go up, so this stays true however stale the entry is
+	if cached && entry.found && reqNum < entry.highest {
 		return false, nil
 	}
 
-	matched := false
-	for _, e := range entries {
-		if e.IsDir() {
+	if !cached || time.Since(entry.fetchedAt) >= indexCacheTTL {
+		highest, found, err := fetchHighest(r.Context(), key)
+		if err != nil {
+			// fail closed so the in-progress replay can't skip the auth
+			return false, err
+		}
+		entry = cachedIndex{highest: highest, found: found, fetchedAt: time.Now()}
+		indexCacheMu.Lock()
+		indexCache[key] = entry
+		indexCacheMu.Unlock()
+	}
+
+	return entry.found && reqNum == entry.highest, nil
+}
+
+func fetchHighest(ctx context.Context, indexURL string) (highest uint64, found bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, indexURL, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	resp, err := indexClient.Do(req)
+	if err != nil {
+		return 0, false, fmt.Errorf("latest_replay: fetching index: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, false, fmt.Errorf("latest_replay: fetching index %s: %s", indexURL, resp.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 0, false, fmt.Errorf("latest_replay: reading index: %w", err)
+	}
+
+	// hopefully nginx doesnt change their template thingy or we're all fucked
+	for _, chunk := range strings.Split(string(body), `href="`)[1:] {
+		name, _, ok := strings.Cut(chunk, `"`)
+		if !ok {
 			continue
 		}
-		if n, ok := parseReplayNum(e.Name()); ok {
-			if n > reqNum {
-				return false, nil
-			}
-			if n == reqNum {
-				matched = true
-			}
+		if n, ok := parseReplayNum(name); ok && (!found || n > highest) {
+			highest, found = n, true
 		}
 	}
-	return matched, nil
+	return highest, found, nil
 }
 
 func parseReplayNum(name string) (uint64, bool) {
@@ -100,6 +159,7 @@ func parseReplayNum(name string) (uint64, bool) {
 }
 
 var (
+	_ caddy.Provisioner                 = (*MatchLatestReplay)(nil)
 	_ caddyhttp.RequestMatcherWithError = (*MatchLatestReplay)(nil)
 	_ caddyfile.Unmarshaler             = (*MatchLatestReplay)(nil)
 )

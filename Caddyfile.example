@@ -1,8 +1,6 @@
 example.com {
-	root * /srv/replays
-
 	@latest {
-		latest_replay
+		latest_replay https://replays.monkestation.com
 	}
 
 	# generate hash with: caddy hash-password
@@ -10,5 +8,7 @@ example.com {
 		admin $2a$14$Zkx19XLiW6VYouLHR5NmfOFU0z2GTNmpkT/5qqR7hx4IjWJPDhjvG
 	}
 
-	file_server browse
+	reverse_proxy https://replays.monkestation.com {
+		header_up Host {upstream_hostport}
+	}
 }
